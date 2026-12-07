@@ -9,7 +9,7 @@ prepare_config
 nft_up
 rules_up
 
-log "interface ${AWG_IF}, address ${AWG_ADDRESS}, endpoint ${ENDPOINT_IP}:${ENDPOINT_PORT}, strict=${opt_strict}"
+log "interface ${AWG_IF}, address ${AWG_ADDRESS}, peer subnet ${PEER_SUBNET}, endpoint ${ENDPOINT_IP}:${ENDPOINT_PORT}, strict=${opt_strict}"
 log "watching DNS responses for ${#DOMAINS[@]} names, cidrs: ${#CIDRS[@]}, route timeout ${opt_route_timeout}s"
 if [[ $opt_strict == true ]]; then
   log "strict mode: selected destinations are blackholed until the handshake is fresh"

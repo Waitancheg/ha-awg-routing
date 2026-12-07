@@ -13,6 +13,14 @@ configuration:
   address:
     name: Tunnel address
     description: IPv4 address of this client inside the tunnel, for example 10.8.0.2/32. Taken from the pasted config when that is set.
+  peer_subnet:
+    name: Tunnel peer subnet
+    description: >-
+      Other peers on this tunnel (the VPS, a router, phones). Traffic to them
+      always leaves through awg0, including replies to incoming connections.
+      Leave empty to derive it: a /32 address uses its /24 (10.9.9.5/32 becomes
+      10.9.9.0/24); any wider address uses that prefix. Does not change the
+      host default route and does not need to be listed under CIDRs.
   jc:
     name: Jc
     description: Junk-packet count before a handshake. 0 omits Jc/Jmin/Jmax. Must match the server when obfuscation is enabled.

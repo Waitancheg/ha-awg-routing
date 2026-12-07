@@ -2,6 +2,9 @@
 # Shared helpers for the AmneziaWG selective-routing add-on.
 # The tunnel never owns the main default route: only fwmark 0x77 is looked up
 # in table 51820, whose default is awg0 (or a blackhole while strict mode is down).
+# Replies to other tunnel peers use table 51821. That table is not blackholed
+# when the handshake is stale, and its rule is before Tailscale so an exit node
+# cannot send those replies out tailscale0.
 
 AWG_IF=awg0
 AWG_TABLE=51820
@@ -10,6 +13,11 @@ AWG_MARK=0x77
 # and 100.64.0.0/10 are left on Tailscale's own rules.
 AWG_RULE_PRIO=5100
 AWG_ENDPOINT_RULE_PRIO=5050
+# After the fwmark rule, so a CIDR mark still uses table 51820, and before
+# Tailscale (~5210). A route in the main table is not enough: an exit node
+# matches "lookup 52" first and never sees a more specific main-table route.
+AWG_PEER_RULE_PRIO=5150
+AWG_PEER_TABLE=51821
 AWG_NFT=awg_pbr
 # Used by awg-monitor after this file is sourced.
 # shellcheck disable=SC2034
@@ -90,6 +98,7 @@ load_options() {
   opt_awg_conf=$(jq -r '.awg_conf // ""' <<<"$OPT_JSON")
   opt_private_key=$(jq -r '.private_key // ""' <<<"$OPT_JSON")
   opt_address=$(jq -r '.address // ""' <<<"$OPT_JSON")
+  opt_peer_subnet=$(jq -r '.peer_subnet // ""' <<<"$OPT_JSON")
   opt_jc=$(jq -r '.jc // 0' <<<"$OPT_JSON")
   opt_jmin=$(jq -r '.jmin // 0' <<<"$OPT_JSON")
   opt_jmax=$(jq -r '.jmax // 0' <<<"$OPT_JSON")
@@ -130,6 +139,12 @@ load_options() {
     trace | debug | info | notice | warning | error | fatal) ;;
     *) die "unknown log_level" ;;
   esac
+  if [[ -n $opt_peer_subnet ]]; then
+    if [[ $opt_peer_subnet == 0.0.0.0/0 ]]; then
+      die "peer_subnet must not be 0.0.0.0/0"
+    fi
+    valid_cidr "$opt_peer_subnet" || die "invalid peer_subnet: ${opt_peer_subnet}"
+  fi
   [[ -z $opt_h1 ]] || valid_hrange "$opt_h1" || die "bad H1"
   [[ -z $opt_h2 ]] || valid_hrange "$opt_h2" || die "bad H2"
   [[ -z $opt_h3 ]] || valid_hrange "$opt_h3" || die "bad H3"
@@ -413,8 +428,55 @@ prepare_config() {
     build_structured
   fi
   write_awg_conf
+  derive_peer_subnet
   write_domains
   write_runtime_env
+}
+
+# Network address of ip/prefix. Prefix 0 yields 0.0.0.0/0; callers reject that.
+network_cidr() {
+  local ip=$1 prefix=$2 a b c d n mask net
+  IFS=. read -r a b c d <<<"$ip"
+  n=$(( (a << 24) | (b << 16) | (c << 8) | d ))
+  if (( prefix <= 0 )); then
+    mask=0
+  elif (( prefix >= 32 )); then
+    mask=4294967295
+  else
+    mask=$(( (4294967295 << (32 - prefix)) & 4294967295 ))
+  fi
+  net=$(( n & mask ))
+  printf '%d.%d.%d.%d/%s' \
+    $(( (net >> 24) & 255 )) \
+    $(( (net >> 16) & 255 )) \
+    $(( (net >> 8) & 255 )) \
+    $(( net & 255 )) \
+    "$prefix"
+}
+
+ip_in_cidr() {
+  [[ $(network_cidr "$1" "${2#*/}") == "$2" ]]
+}
+
+# /32 is one host, so the rest of that /24 is the peer network unless peer_subnet is set.
+# A wider Address prefix is used as given (10.9.9.5/24 -> 10.9.9.0/24).
+derive_peer_subnet() {
+  local ip prefix
+  ip=${AWG_ADDRESS%%/*}
+  prefix=${AWG_ADDRESS#*/}
+  if [[ -n ${opt_peer_subnet:-} ]]; then
+    ip=${opt_peer_subnet%%/*}
+    prefix=${opt_peer_subnet#*/}
+  elif (( prefix == 32 )); then
+    prefix=24
+  fi
+  PEER_SUBNET=$(network_cidr "$ip" "$prefix")
+  if [[ $PEER_SUBNET == 0.0.0.0/0 || $prefix -eq 0 ]]; then
+    die "peer subnet must not be the default route"
+  fi
+  if ip_in_cidr "$ENDPOINT_IP" "$PEER_SUBNET"; then
+    log "warning: endpoint ${ENDPOINT_IP} is inside ${PEER_SUBNET}; outer packets to the endpoint stay on the main route"
+  fi
 }
 
 write_domains() {
@@ -434,6 +496,7 @@ write_runtime_env() {
     printf 'ENDPOINT_HOST=%q\n' "$ENDPOINT_HOST"
     printf 'ENDPOINT_PORT=%q\n' "$ENDPOINT_PORT"
     printf 'ENDPOINT_IP=%q\n' "$ENDPOINT_IP"
+    printf 'PEER_SUBNET=%q\n' "$PEER_SUBNET"
     printf 'PEER_PUB=%q\n' "$PEER_PUB"
     printf 'opt_strict=%q\n' "$opt_strict"
     printf 'opt_warmup=%q\n' "$opt_warmup"
@@ -486,7 +549,10 @@ nft_up() {
     printf '  chain output { type route hook output priority mangle; policy accept; jump tag; }\n'
     printf '  chain prerouting { type filter hook prerouting priority mangle; policy accept; jump tag; }\n'
     printf '  chain postrouting { type filter hook postrouting priority mangle; policy accept; oifname "%s" tcp flags syn tcp option maxseg size set %s; }\n' "$AWG_IF" "$AWG_MSS"
-    printf '  chain srcnat { type nat hook postrouting priority srcnat; policy accept; oifname "%s" masquerade; }\n' "$AWG_IF"
+    # New flows that still carry the LTE source are rewritten to the tunnel address.
+    # Packets already from that address (replies to peers, and new flows whose
+    # route selected it) are left alone: masquerade would rewrite the reply tuple.
+    printf '  chain srcnat { type nat hook postrouting priority srcnat; policy accept; oifname "%s" ct state new,untracked ip saddr != %s masquerade; }\n' "$AWG_IF" "$AWG_ADDR_HOST"
     if [[ $opt_strict == true ]]; then
       printf '  chain v6out { type filter hook output priority filter; policy accept; ip6 daddr @routed_v6 reject with icmpv6 admin-prohibited; }\n'
       printf '  chain v6fwd { type filter hook forward priority filter; policy accept; ip6 daddr @routed_v6 reject with icmpv6 admin-prohibited; }\n'
@@ -520,11 +586,27 @@ nft_add_elements() {
   nft add element inet "$AWG_NFT" "$set" "{ ${joined} }"
 }
 
+# Drop every rule we installed at this priority. A foreign rule is left in place.
+delete_our_rule() {
+  local prio=$1 marker=$2 cur
+  while true; do
+    cur=$(ip rule show priority "$prio" 2>/dev/null || true)
+    [[ -n $cur ]] || return 0
+    if [[ $cur == *"$marker"* ]]; then
+      ip rule del priority "$prio" 2>/dev/null || return 0
+    else
+      return 0
+    fi
+  done
+}
+
 cleanup_dataplane() {
   nft delete table inet "$AWG_NFT" 2>/dev/null || true
   ip rule del priority "$AWG_RULE_PRIO" 2>/dev/null || true
   ip rule del priority "$AWG_ENDPOINT_RULE_PRIO" 2>/dev/null || true
+  delete_our_rule "$AWG_PEER_RULE_PRIO" "lookup ${AWG_PEER_TABLE}"
   ip route flush table "$AWG_TABLE" 2>/dev/null || true
+  ip route flush table "$AWG_PEER_TABLE" 2>/dev/null || true
   if ip link show "$AWG_IF" >/dev/null 2>&1; then
     ip link del "$AWG_IF" 2>/dev/null || true
   fi
@@ -541,6 +623,30 @@ ensure_fwmark_rule() {
     die "ip rule priority ${AWG_RULE_PRIO} is already used: ${cur}"
   fi
   ip rule add fwmark "$AWG_MARK" lookup "$AWG_TABLE" priority "$AWG_RULE_PRIO"
+}
+
+ensure_peer_rule() {
+  local cur
+  [[ -n ${PEER_SUBNET:-} ]] || return 0
+  cur=$(ip rule show priority "$AWG_PEER_RULE_PRIO" || true)
+  if [[ -n $cur ]]; then
+    if [[ $cur == *"to ${PEER_SUBNET}"* && $cur == *"lookup ${AWG_PEER_TABLE}"* ]]; then
+      return 0
+    fi
+    die "ip rule priority ${AWG_PEER_RULE_PRIO} is already used: ${cur}"
+  fi
+  ip rule add to "$PEER_SUBNET" lookup "$AWG_PEER_TABLE" priority "$AWG_PEER_RULE_PRIO"
+}
+
+ensure_peer_route() {
+  [[ -n ${PEER_SUBNET:-} ]] || return 0
+  ensure_peer_rule
+  # If awg0 goes away the device route disappears with it. The blackhole stays,
+  # so this rule does not fall through to the LTE default or to Tailscale.
+  ip route replace blackhole default table "$AWG_PEER_TABLE"
+  if ip link show "$AWG_IF" >/dev/null 2>&1; then
+    ip route replace "$PEER_SUBNET" dev "$AWG_IF" src "$AWG_ADDR_HOST" table "$AWG_PEER_TABLE"
+  fi
 }
 
 ensure_endpoint_rule() {
@@ -575,6 +681,7 @@ set_route() {
 rules_up() {
   ensure_fwmark_rule
   ensure_endpoint_rule
+  ensure_peer_route
   set_route down
 }
 
