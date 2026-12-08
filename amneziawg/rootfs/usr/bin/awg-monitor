@@ -62,6 +62,7 @@ refresh_endpoint() {
 while true; do
   hs=0 rx=0 tx=0 up=0
   if [[ -f ${AWG_RUN_DIR}/ready ]] && ip link show "$AWG_IF" >/dev/null 2>&1; then
+    ensure_peer_route || log "failed to refresh the peer subnet route"
     dump=$(awg show "$AWG_IF" dump 2>/dev/null || true)
     line=$(printf '%s\n' "$dump" | sed -n '2p')
     if [[ -n $line ]]; then

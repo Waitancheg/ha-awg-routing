@@ -97,7 +97,17 @@ echo '--- strict route and health ---'
 sudo docker exec "$name" ip route show table 51820 | grep -q blackhole
 sudo docker exec "$name" ip rule show | grep -q 'fwmark 0x77'
 sudo docker exec "$name" nft list chain inet awg_pbr v6out | grep -q routed_v6
-sudo docker exec "$name" nft list chain inet awg_pbr srcnat | grep -q 'oifname "awg0" masquerade'
+sudo docker exec "$name" nft list chain inet awg_pbr srcnat | grep -q 'oifname "awg0".*ip saddr != 10.8.0.2 masquerade'
+echo '--- peer subnet route ---'
+for _ in $(seq 1 30); do
+  if sudo docker exec "$name" ip route show table 51821 | grep -q '10.8.0.0/24 dev awg0'; then
+    break
+  fi
+  sleep 0.5
+done
+sudo docker exec "$name" ip route show table 51821 | grep -q '10.8.0.0/24 dev awg0'
+sudo docker exec "$name" ip rule show priority 5150 | grep -q 'to 10.8.0.0/24 lookup 51821'
+sudo docker exec "$name" ip route get 10.8.0.1 | grep -q 'dev awg0'
 sudo docker exec "$name" curl -fsS http://127.0.0.1:10799/cgi-bin/health | grep -q ok
 
 echo '--- cache persisted ---'

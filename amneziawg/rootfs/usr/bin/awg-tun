@@ -42,15 +42,20 @@ awg setconf "$AWG_IF" "${AWG_RUN_DIR}/awg0.conf"
 ip link set "$AWG_IF" up
 ip addr replace "$AWG_ADDRESS" dev "$AWG_IF"
 ip link set dev "$AWG_IF" mtu "$AWG_MTU"
-# Replies arrive on awg0 while the main route back to that source is the LTE
-# default. Loose rp_filter accepts them. /proc/sys is read-only in a normal
+# Return traffic from the internet is asymmetric: its main route is still LTE.
+# Loose rp_filter accepts that. Sources in the peer subnet route back via awg0,
+# so strict mode accepts them as well. /proc/sys is read-only in a normal
 # container; on HA OS with host_network the write often still works.
 if ! sysctl -w "net.ipv4.conf.${AWG_IF}.rp_filter=2" >/dev/null 2>&1; then
   log "could not set rp_filter=2 on ${AWG_IF}; if tunnel replies are dropped, set it on the host"
 fi
 sysctl -w "net.ipv6.conf.${AWG_IF}.disable_ipv6=1" >/dev/null 2>&1 || true
+ensure_peer_route
 touch "${AWG_RUN_DIR}/ready"
-log "${AWG_IF} is up"
+log "${AWG_IF} is up, tunnel peers ${PEER_SUBNET} via ${AWG_IF}"
+rp_if=$(sysctl -n "net.ipv4.conf.${AWG_IF}.rp_filter" 2>/dev/null || echo '?')
+rp_all=$(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null || echo '?')
+log "rp_filter ${AWG_IF}=${rp_if} all=${rp_all}"
 
 set +e
 wait "$pid"
