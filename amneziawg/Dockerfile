@@ -57,7 +57,8 @@ COPY --from=snoop-build /out/dns-snoop /usr/bin/dns-snoop
 COPY rootfs /
 RUN find /etc/s6-overlay/s6-rc.d -type f \( -name run -o -name finish \) -exec chmod 755 {} + \
  && chmod 755 /usr/bin/awg-up /usr/bin/awg-down /usr/bin/awg-tun /usr/bin/awg-dns \
-      /usr/bin/awg-monitor /usr/bin/awg-health /usr/bin/awg-finish /usr/lib/awg/health-respond
+      /usr/bin/awg-monitor /usr/bin/awg-health /usr/bin/awg-finish /usr/bin/awg-p2p \
+      /usr/lib/awg/health-respond
 ENV S6_KILL_GRACETIME=8000 \
     S6_KILL_FINISH_MAXTIME=8000 \
     S6_SERVICES_GRACETIME=8000

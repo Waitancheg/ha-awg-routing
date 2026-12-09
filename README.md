@@ -134,15 +134,18 @@ curl -sI http://10.9.9.5:8123
 
 ## Остановка
 
-Штатная остановка сохраняет кэш, затем снимает таблицу `awg_pbr`, правила 5050, 5100 и 5150, таблицы 51820 и 51821 и `awg0`. Если процесс убили без скрипта:
+Штатная остановка сохраняет кэш, затем снимает таблицу `awg_pbr`, правила 5020, 5030, 5040, 5050, 5100 и 5150, таблицы 51820 и 51821, `awgp2p` (если он был включён) и `awg0`. Если процесс убили без скрипта:
 
 ```bash
 nft delete table inet awg_pbr
 ip rule del priority 5100
 ip rule del priority 5050
-ip rule del priority 5150
+ip rule del priority 5040
+ip rule del priority 5030
+ip rule del priority 5020
 ip route flush table 51820
 ip route flush table 51821
+ip link del awgp2p
 ip link del awg0
 ```
 
@@ -151,6 +154,46 @@ DNS при этом ничего восстанавливать не нужно:
 ## Права
 
 Нужны сеть хоста и `NET_ADMIN`: метки, NFLOG и интерфейс живут в сетевом пространстве HA OS. AppArmor выключен, потому что стандартный профиль режет netlink nftables и tun. `SYS_MODULE` не нужен. Роль manager не запрашивается: DNS Supervisor не меняется.
+
+## Прямой туннель awgp2p
+
+По умолчанию выключен (`p2p: false`). Пока он выключен, основной туннель, его конфиг, nftables и правила маршрутизации не меняются.
+
+`p2p: true` поднимает второй `amneziawg-go` на интерфейсе `awgp2p`: прямой туннель дача ↔ дом через VPS-хаб. Параметры обфускации интерфейса (Jc, Jmin, Jmax, S1–S4, H1–H4, I1–I5, HeaderProtectionKey и остальные поля, кроме ключа и порта) копируются из `awg_conf`.
+
+При первом запуске пара ключей пишется в `/data/awgp2p.key` и больше не создаётся, пока файл на месте. В лог попадает только публичный ключ — его нужно добавить пиром на хабе и на домашнем роутере. Приватный ключ, PSK, HeaderProtectionKey и текст `awg_conf` в лог не пишутся.
+
+Пиры `awgp2p`:
+
+- хаб, endpoint фиксированный (`p2p_hub`), AllowedIPs `p2p_hub_allowed`, keepalive 25;
+- дом, ключ `p2p_home_public_key`, AllowedIPs `p2p_home_tunnel` и `p2p_home_lan`, keepalive 25. Endpoint дома в конфиге нет: раз в 20 секунд он читается из `p2p_signal` (по умолчанию `http://10.9.10.1:8088/endpoints`, только через `awgp2p`) и ставится, если `ip:port` изменился.
+
+Пока handshake с домом моложе `p2p_handshake` секунд (по умолчанию 150), сеть `p2p_home_lan` получает маршрут в `awgp2p` с метрикой 10: в основной таблице и в таблицах 51820 и 51821. Более точный маршрут побеждает путь через `awg0`, в том числе blackhole строгого режима. Когда handshake устарел, эти маршруты снимаются, и трафик снова идёт прежним путём.
+
+Внешний UDP `awgp2p` (публичный адрес хаба и узнанный адрес дома) и подсеть самого туннеля уходят в основную таблицу правилами 5040, 5030 и 5020, раньше метки `0x77`. Строгий режим их не забирает. `exclude_cidrs`, warmup и `rp_filter` основного туннеля не меняются; на `awgp2p` так же ставится loose `rp_filter`.
+
+```yaml
+p2p: false
+p2p_listen_port: 51830
+p2p_address: 10.9.10.3/24
+p2p_hub: 151.243.180.151:51830
+p2p_hub_public_key: "<hub>"
+p2p_hub_allowed: 10.9.10.1/32
+p2p_home_public_key: "<home>"
+p2p_home_tunnel: 10.9.10.2/32
+p2p_home_lan: 192.168.1.0/24
+p2p_handshake: 150
+p2p_signal: http://10.9.10.1:8088/endpoints
+```
+
+MTU `awgp2p` — 1280. Проверка:
+
+```bash
+awg show awgp2p
+ip rule show priority 5020
+ip rule show priority 5040
+ip route get 192.168.1.1
+```
 
 ## Версии
 

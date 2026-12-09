@@ -1,10 +1,20 @@
 #!/bin/bash
 set -euo pipefail
+
+tun_alive() {
+  local pid comm pidfile=/run/awg/tun.pid
+  [[ -f $pidfile ]] || return 1
+  pid=$(tr -cd '0-9' <"$pidfile")
+  [[ -n $pid && -r /proc/$pid/cmdline ]] || return 1
+  comm=$(tr '\0' ' ' </proc/"$pid"/cmdline)
+  [[ $comm == *amneziawg-go* && ( $comm == *" -f awg0 "* || $comm == *" -f awg0" ) ]]
+}
+
 code=200
 reason=OK
 body=ok
 if [[ -f /run/awg/ready ]]; then
-  if ! pgrep -x amneziawg-go >/dev/null 2>&1 || ! pgrep -x dns-snoop >/dev/null 2>&1; then
+  if ! tun_alive || ! pgrep -x dns-snoop >/dev/null 2>&1; then
     code=503
     reason="Service Unavailable"
     body=down

@@ -25,6 +25,18 @@ AWG_HANDSHAKE_MAX_AGE=180
 HEALTH_PORT=10799
 AWG_RUN_DIR=${AWG_RUN_DIR:-/run/awg}
 AWG_OPTIONS=${AWG_OPTIONS:-/data/options.json}
+AWG_DATA=${AWG_DATA:-/data}
+# Optional second tunnel. 5020-5040 are before the fwmark rule (5100), so
+# awgp2p's UDP and its own subnet use the main table while strict mode
+# blackholes table 51820. Home LAN uses metric 10, including inside 51820,
+# so it wins over the main tunnel and disappears again when the handshake is stale.
+P2P_IF=awgp2p
+P2P_MTU=1280
+P2P_KEEPALIVE=25
+P2P_ROUTE_METRIC=10
+P2P_NET_RULE_PRIO=5020
+P2P_HOME_EP_RULE_PRIO=5030
+P2P_HUB_RULE_PRIO=5040
 
 log() { printf '[awg] %s\n' "$*"; }
 die() { printf '[awg] %s\n' "$*" >&2; exit 1; }
@@ -117,6 +129,17 @@ load_options() {
   opt_warmup=$(jq -r 'if has("warmup") then .warmup else true end' <<<"$OPT_JSON")
   opt_route_timeout=$(jq -r '.route_timeout // 86400' <<<"$OPT_JSON")
   opt_log_level=$(jq -r '.log_level // "info"' <<<"$OPT_JSON")
+  opt_p2p=$(jq -r 'if has("p2p") then .p2p else false end' <<<"$OPT_JSON")
+  opt_p2p_listen=$(jq -r '.p2p_listen_port // 51830' <<<"$OPT_JSON")
+  opt_p2p_address=$(jq -r '.p2p_address // "10.9.10.3/24"' <<<"$OPT_JSON")
+  opt_p2p_hub=$(jq -r '.p2p_hub // "151.243.180.151:51830"' <<<"$OPT_JSON")
+  opt_p2p_hub_pub=$(jq -r '.p2p_hub_public_key // "aTKOvAvSQlPvrb0yFVtFp7Jatz0THlfXg6VP6x7s5A8="' <<<"$OPT_JSON")
+  opt_p2p_hub_allowed=$(jq -r '.p2p_hub_allowed // "10.9.10.1/32"' <<<"$OPT_JSON")
+  opt_p2p_home_pub=$(jq -r '.p2p_home_public_key // "+3je3GZZ8/6JM8X+bl8GzL3pQlX/xulXiEQINCIC23Q="' <<<"$OPT_JSON")
+  opt_p2p_home_tunnel=$(jq -r '.p2p_home_tunnel // "10.9.10.2/32"' <<<"$OPT_JSON")
+  opt_p2p_home_lan=$(jq -r '.p2p_home_lan // "192.168.1.0/24"' <<<"$OPT_JSON")
+  opt_p2p_handshake=$(jq -r '.p2p_handshake // 150' <<<"$OPT_JSON")
+  opt_p2p_signal=$(jq -r '.p2p_signal // "http://10.9.10.1:8088/endpoints"' <<<"$OPT_JSON")
 
   mapfile -t opt_domains < <(jq -r '.domains // [] | .[]' <<<"$OPT_JSON")
   mapfile -t opt_cidrs < <(jq -r '.cidrs // [] | .[]' <<<"$OPT_JSON")
@@ -124,6 +147,10 @@ load_options() {
 
   [[ $opt_strict == true || $opt_strict == false ]] || die "strict must be true or false"
   [[ $opt_warmup == true || $opt_warmup == false ]] || die "warmup must be true or false"
+  if [[ $opt_p2p != true && $opt_p2p != false ]]; then
+    log "p2p must be true or false; awgp2p stays down"
+    opt_p2p=false
+  fi
   if ! valid_uint "$opt_jc" || ! valid_uint "$opt_jmin" || ! valid_uint "$opt_jmax"; then
     die "Jc/Jmin/Jmax must be integers"
   fi
@@ -430,6 +457,13 @@ prepare_config() {
   write_awg_conf
   derive_peer_subnet
   write_domains
+  if [[ ${opt_p2p:-false} == true ]]; then
+    if ! prepare_p2p; then
+      rm -f "${AWG_RUN_DIR}/awgp2p.conf"
+      opt_p2p=false
+      log "awgp2p left down; main tunnel config is unchanged"
+    fi
+  fi
   write_runtime_env
 }
 
@@ -507,6 +541,23 @@ write_runtime_env() {
       trace | debug) printf 'LOG_LEVEL=%q\n' verbose ;;
       *) printf 'LOG_LEVEL=%q\n' error ;;
     esac
+    if [[ ${opt_p2p:-false} == true ]]; then
+      printf 'opt_p2p=%q\n' true
+      printf 'P2P_ADDRESS=%q\n' "$opt_p2p_address"
+      printf 'P2P_ADDR_HOST=%q\n' "$P2P_ADDR_HOST"
+      printf 'P2P_LISTEN=%q\n' "$opt_p2p_listen"
+      printf 'P2P_PUB=%q\n' "$P2P_PUB"
+      printf 'P2P_HUB_IP=%q\n' "$P2P_HUB_IP"
+      printf 'P2P_HUB_PORT=%q\n' "$P2P_HUB_PORT"
+      printf 'P2P_HUB_PUB=%q\n' "$opt_p2p_hub_pub"
+      printf 'P2P_HOME_PUB=%q\n' "$opt_p2p_home_pub"
+      printf 'P2P_HOME_LAN=%q\n' "$opt_p2p_home_lan"
+      printf 'P2P_HOME_TUNNEL=%q\n' "$opt_p2p_home_tunnel"
+      printf 'P2P_SIGNAL=%q\n' "$opt_p2p_signal"
+      printf 'P2P_SIGNAL_IP=%q\n' "$P2P_SIGNAL_IP"
+      printf 'P2P_FRESH=%q\n' "$opt_p2p_handshake"
+      printf 'P2P_NET=%q\n' "$P2P_NET"
+    fi
   } >"${AWG_RUN_DIR}/runtime.env"
   chmod 600 "${AWG_RUN_DIR}/runtime.env"
 }
@@ -533,6 +584,10 @@ nft_up() {
   fi
   excl+=("${EXCLUDES[@]}")
   excl+=("${ENDPOINT_IP}/32")
+  if [[ ${opt_p2p:-false} == true ]]; then
+    [[ -n ${P2P_HUB_IP:-} ]] && excl+=("${P2P_HUB_IP}/32")
+    [[ -n ${P2P_NET:-} ]] && excl+=("$P2P_NET")
+  fi
 
   {
     printf 'table inet %s {\n' "$AWG_NFT"
@@ -542,13 +597,21 @@ nft_up() {
     printf '  set exclude_v4 { type ipv4_addr; flags interval; auto-merge; }\n'
     printf '  chain tag {\n'
     printf '    iifname "%s" return\n' "$AWG_IF"
+    if [[ ${opt_p2p:-false} == true ]]; then
+      printf '    iifname "%s" return\n' "$P2P_IF"
+    fi
     printf '    ip daddr @exclude_v4 return\n'
     printf '    ip daddr @cidrs_v4 meta mark set %s counter comment "awg cidr"\n' "$AWG_MARK"
     printf '    ip daddr @routed_v4 meta mark set %s counter comment "awg domain"\n' "$AWG_MARK"
     printf '  }\n'
     printf '  chain output { type route hook output priority mangle; policy accept; jump tag; }\n'
     printf '  chain prerouting { type filter hook prerouting priority mangle; policy accept; jump tag; }\n'
-    printf '  chain postrouting { type filter hook postrouting priority mangle; policy accept; oifname "%s" tcp flags syn tcp option maxseg size set %s; }\n' "$AWG_IF" "$AWG_MSS"
+    if [[ ${opt_p2p:-false} == true ]]; then
+      printf '  chain postrouting { type filter hook postrouting priority mangle; policy accept; oifname "%s" tcp flags syn tcp option maxseg size set %s; oifname "%s" tcp flags syn tcp option maxseg size set %s; }\n' \
+        "$AWG_IF" "$AWG_MSS" "$P2P_IF" "$((P2P_MTU - 40))"
+    else
+      printf '  chain postrouting { type filter hook postrouting priority mangle; policy accept; oifname "%s" tcp flags syn tcp option maxseg size set %s; }\n' "$AWG_IF" "$AWG_MSS"
+    fi
     # New flows that still carry the LTE source are rewritten to the tunnel address.
     # Packets already from that address (replies to peers, and new flows whose
     # route selected it) are left alone: masquerade would rewrite the reply tuple.
@@ -601,6 +664,7 @@ delete_our_rule() {
 }
 
 cleanup_dataplane() {
+  p2p_cleanup
   nft delete table inet "$AWG_NFT" 2>/dev/null || true
   ip rule del priority "$AWG_RULE_PRIO" 2>/dev/null || true
   ip rule del priority "$AWG_ENDPOINT_RULE_PRIO" 2>/dev/null || true
@@ -683,6 +747,9 @@ rules_up() {
   ensure_endpoint_rule
   ensure_peer_route
   set_route down
+  if [[ ${opt_p2p:-false} == true ]]; then
+    p2p_rules_up || log "awgp2p policy rules were not installed; main tunnel rules stay in place"
+  fi
 }
 
 ha_state() {
@@ -703,5 +770,330 @@ count_routed() {
     printf '0'
   else
     printf '%s\n' "$ips" | sort -u | wc -l | tr -d '[:space:]'
+  fi
+}
+
+p2p_tool() {
+  if [[ -n ${AWG_TOOL:-} ]]; then
+    command "$AWG_TOOL" "$@"
+  else
+    command awg "$@"
+  fi
+}
+
+p2p_fail() {
+  log "$1"
+  return 1
+}
+
+prepare_p2p() {
+  local home_ip host port keyfile tmp
+  [[ $opt_p2p_listen =~ ^[0-9]+$ && $opt_p2p_listen -ge 1 && $opt_p2p_listen -le 65535 ]] ||
+    p2p_fail "awgp2p listen port is invalid" || return 1
+  valid_addr "$opt_p2p_address" || p2p_fail "awgp2p address is invalid" || return 1
+  [[ $opt_p2p_hub == *:* && $opt_p2p_hub != *'['* ]] || p2p_fail "awgp2p hub endpoint must be ipv4:port" || return 1
+  P2P_HUB_PORT=${opt_p2p_hub##*:}
+  P2P_HUB_IP=${opt_p2p_hub%:*}
+  valid_ipv4 "$P2P_HUB_IP" || p2p_fail "awgp2p hub endpoint must be ipv4:port" || return 1
+  [[ $P2P_HUB_PORT =~ ^[0-9]+$ && $P2P_HUB_PORT -ge 1 && $P2P_HUB_PORT -le 65535 ]] ||
+    p2p_fail "awgp2p hub endpoint must be ipv4:port" || return 1
+  valid_key "$opt_p2p_hub_pub" || p2p_fail "awgp2p hub public key is invalid" || return 1
+  valid_key "$opt_p2p_home_pub" || p2p_fail "awgp2p home public key is invalid" || return 1
+  [[ $opt_p2p_hub_pub != "$opt_p2p_home_pub" ]] || p2p_fail "awgp2p hub and home public keys must differ" || return 1
+  valid_cidr "$opt_p2p_hub_allowed" || p2p_fail "awgp2p hub AllowedIPs is invalid" || return 1
+  valid_cidr "$opt_p2p_home_tunnel" || p2p_fail "awgp2p home tunnel address is invalid" || return 1
+  valid_cidr "$opt_p2p_home_lan" || p2p_fail "awgp2p home LAN is invalid" || return 1
+  [[ $opt_p2p_handshake =~ ^[0-9]+$ && $opt_p2p_handshake -ge 30 && $opt_p2p_handshake -le 3600 ]] ||
+    p2p_fail "awgp2p handshake age is invalid" || return 1
+  [[ $opt_p2p_signal =~ ^http://([0-9]{1,3}(\.[0-9]{1,3}){3}):([0-9]{1,5})(/[A-Za-z0-9._~/-]*)?$ ]] ||
+    p2p_fail "awgp2p signal URL is invalid" || return 1
+  host=${BASH_REMATCH[1]}
+  port=${BASH_REMATCH[3]}
+  valid_ipv4 "$host" || p2p_fail "awgp2p signal URL is invalid" || return 1
+  [[ $port -ge 1 && $port -le 65535 ]] || p2p_fail "awgp2p signal URL is invalid" || return 1
+  P2P_SIGNAL_IP=$host
+  P2P_ADDR_HOST=${opt_p2p_address%%/*}
+  P2P_NET=$(network_cidr "$P2P_ADDR_HOST" "${opt_p2p_address#*/}")
+  ip_in_cidr "$P2P_SIGNAL_IP" "$P2P_NET" || p2p_fail "awgp2p signal host must be inside ${P2P_NET}" || return 1
+  ip_in_cidr "$P2P_SIGNAL_IP" "$opt_p2p_hub_allowed" ||
+    p2p_fail "awgp2p signal host must be inside hub AllowedIPs" || return 1
+  home_ip=${opt_p2p_home_tunnel%%/*}
+  ip_in_cidr "$home_ip" "$P2P_NET" || p2p_fail "awgp2p home tunnel address must be inside ${P2P_NET}" || return 1
+  [[ $home_ip != "$P2P_ADDR_HOST" ]] || p2p_fail "awgp2p home tunnel address must not be this host" || return 1
+
+  if [[ -z ${AWG_TOOL:-} ]] && ! command -v awg >/dev/null 2>&1; then
+    p2p_fail "awgp2p needs the awg tool; leaving it down" || return 1
+  fi
+  mkdir -p "$AWG_DATA" || p2p_fail "awgp2p cannot create ${AWG_DATA}" || return 1
+  keyfile="${AWG_DATA}/awgp2p.key"
+  if [[ ! -s $keyfile ]]; then
+    tmp=$(mktemp "${AWG_DATA}/awgp2p.key.XXXXXX") || p2p_fail "awgp2p key generation failed" || return 1
+    chmod 600 "$tmp" || true
+    if ! p2p_tool genkey >"$tmp"; then
+      rm -f "$tmp"
+      p2p_fail "awgp2p key generation failed" || return 1
+    fi
+    if [[ -s $keyfile ]]; then
+      rm -f "$tmp"
+    else
+      mv "$tmp" "$keyfile" || p2p_fail "awgp2p key generation failed" || return 1
+    fi
+  fi
+  chmod 600 "$keyfile" || true
+  P2P_PRIV=$(tr -d '[:space:]' <"$keyfile") || return 1
+  if ! valid_key "$P2P_PRIV"; then
+    p2p_fail "awgp2p key file is invalid; not regenerating" || return 1
+  fi
+  P2P_PUB=$(printf '%s\n' "$P2P_PRIV" | p2p_tool pubkey | tr -d '[:space:]') ||
+    p2p_fail "awgp2p public key could not be derived" || return 1
+  valid_key "$P2P_PUB" || p2p_fail "awgp2p public key could not be derived" || return 1
+  printf '%s\n' "$P2P_PUB" >"${AWG_DATA}/awgp2p.pub" || return 1
+  chmod 644 "${AWG_DATA}/awgp2p.pub" || true
+  log "awgp2p public key ${P2P_PUB}"
+  write_p2p_conf || return 1
+  unset P2P_PRIV
+}
+
+write_p2p_conf() {
+  local k
+  {
+    printf '[Interface]\n'
+    printf 'PrivateKey = %s\n' "$P2P_PRIV"
+    printf 'ListenPort = %s\n' "$opt_p2p_listen"
+    for k in Jc Jmin Jmax S1 S2 S3 S4 H1 H2 H3 H4 I1 I2 I3 I4 I5 \
+      HeaderProtectionKey ContentPaddingAddition RekeyAfterTime RekeyTimeout RejectAfterTime \
+      KeepaliveTimeout MaxHandshakeAttempts RandomTrailers DisableCookies; do
+      [[ -n ${IFACE[$k]+x} ]] && printf '%s = %s\n' "$k" "${IFACE[$k]}"
+    done
+    printf '\n[Peer]\n'
+    printf 'PublicKey = %s\n' "$opt_p2p_hub_pub"
+    printf 'Endpoint = %s\n' "${P2P_HUB_IP}:${P2P_HUB_PORT}"
+    printf 'AllowedIPs = %s\n' "$opt_p2p_hub_allowed"
+    printf 'PersistentKeepalive = %s\n' "$P2P_KEEPALIVE"
+    printf '\n[Peer]\n'
+    printf 'PublicKey = %s\n' "$opt_p2p_home_pub"
+    printf 'AllowedIPs = %s, %s\n' "$opt_p2p_home_tunnel" "$opt_p2p_home_lan"
+    printf 'PersistentKeepalive = %s\n' "$P2P_KEEPALIVE"
+  } >"${AWG_RUN_DIR}/awgp2p.conf"
+  chmod 600 "${AWG_RUN_DIR}/awgp2p.conf"
+}
+
+ensure_lookup_main_rule() {
+  local prio=$1 dest=$2 cur
+  [[ -n $dest ]] || return 0
+  cur=$(ip rule show priority "$prio" 2>/dev/null || true)
+  if [[ -n $cur ]]; then
+    if [[ $cur == *"to ${dest} "* || $cur == *"to ${dest}" ]]; then
+      [[ $cur == *"lookup main"* ]] && return 0
+    fi
+    if [[ $cur == *"lookup main"* ]]; then
+      ip rule del priority "$prio" || return 1
+    else
+      log "ip rule priority ${prio} is already used: ${cur}"
+      return 1
+    fi
+  fi
+  ip rule add to "$dest" lookup main priority "$prio"
+}
+
+p2p_rules_up() {
+  ensure_lookup_main_rule "$P2P_NET_RULE_PRIO" "$P2P_NET" || return 1
+  ensure_lookup_main_rule "$P2P_HUB_RULE_PRIO" "$P2P_HUB_IP" || return 1
+}
+
+p2p_kill_pidfile() {
+  local file=$1 needle=$2 pid comm
+  [[ -f $file ]] || return 0
+  pid=$(tr -cd '0-9' <"$file" || true)
+  rm -f "$file"
+  [[ -n $pid && -r /proc/$pid/cmdline ]] || return 0
+  comm=$(tr '\0' ' ' </proc/"$pid"/cmdline || true)
+  if [[ $comm == *"$needle"* ]]; then
+    kill "$pid" 2>/dev/null || true
+    local _
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      [[ -d /proc/$pid ]] || break
+      sleep 0.1
+    done
+  fi
+}
+
+p2p_cleanup() {
+  p2p_kill_pidfile "${AWG_RUN_DIR}/p2p-sup.pid" awg-p2p
+  p2p_kill_pidfile "${AWG_RUN_DIR}/p2p.pid" awgp2p
+  if ip link show "$P2P_IF" >/dev/null 2>&1; then
+    ip link del "$P2P_IF" 2>/dev/null || true
+  fi
+  rm -f "/var/run/amneziawg/${P2P_IF}.sock"
+  delete_our_rule "$P2P_NET_RULE_PRIO" "lookup main"
+  delete_our_rule "$P2P_HOME_EP_RULE_PRIO" "lookup main"
+  delete_our_rule "$P2P_HUB_RULE_PRIO" "lookup main"
+  rm -f "${AWG_RUN_DIR}/p2p.endpoint" "${AWG_RUN_DIR}/p2p-rp.warned"
+  return 0
+}
+
+p2p_kill_go() {
+  if [[ -n ${p2p_go:-} ]]; then
+    kill "$p2p_go" 2>/dev/null || true
+    wait "$p2p_go" 2>/dev/null || true
+    p2p_go=""
+  fi
+  rm -f "${AWG_RUN_DIR}/p2p.pid"
+}
+
+p2p_start_go() {
+  local ready=0
+  p2p_kill_go
+  if ip link show "$P2P_IF" >/dev/null 2>&1; then
+    ip link del "$P2P_IF" 2>/dev/null || true
+  fi
+  rm -f "/var/run/amneziawg/${P2P_IF}.sock"
+  mkdir -p /var/run/amneziawg
+  amneziawg-go -f "$P2P_IF" &
+  p2p_go=$!
+  printf '%s\n' "$p2p_go" >"${AWG_RUN_DIR}/p2p.pid"
+  local _
+  for _ in $(seq 1 100); do
+    if [[ -S /var/run/amneziawg/${P2P_IF}.sock ]]; then
+      ready=1
+      break
+    fi
+    kill -0 "$p2p_go" 2>/dev/null || break
+    sleep 0.1
+  done
+  if [[ $ready -ne 1 ]]; then
+    p2p_kill_go
+    return 1
+  fi
+  p2p_tool setconf "$P2P_IF" "${AWG_RUN_DIR}/awgp2p.conf" || { p2p_kill_go; return 1; }
+  ip link set "$P2P_IF" up || { p2p_kill_go; return 1; }
+  ip addr replace "$P2P_ADDRESS" dev "$P2P_IF" || { p2p_kill_go; return 1; }
+  ip link set dev "$P2P_IF" mtu "$P2P_MTU" || { p2p_kill_go; return 1; }
+  if ! sysctl -w "net.ipv4.conf.${P2P_IF}.rp_filter=2" >/dev/null 2>&1; then
+    if [[ ! -f ${AWG_RUN_DIR}/p2p-rp.warned ]]; then
+      log "could not set rp_filter=2 on ${P2P_IF}; if direct-tunnel replies are dropped, set it on the host"
+      : >"${AWG_RUN_DIR}/p2p-rp.warned"
+    fi
+  fi
+  sysctl -w "net.ipv6.conf.${P2P_IF}.disable_ipv6=1" >/dev/null 2>&1 || true
+  return 0
+}
+
+p2p_unexclude() {
+  local ip=$1 c
+  [[ -n $ip ]] || return 0
+  [[ $ip == "${ENDPOINT_IP:-}" || $ip == "${P2P_HUB_IP:-}" ]] && return 0
+  if [[ -n ${EXCLUDES+x} ]]; then
+    for c in "${EXCLUDES[@]}"; do
+      [[ $c == "$ip" || $c == "${ip}/32" ]] && return 0
+    done
+  fi
+  nft delete element inet "$AWG_NFT" exclude_v4 "{ ${ip} }" 2>/dev/null || true
+}
+
+p2p_set_home_endpoint() {
+  local ep=$1 ip port live prev prev_ip
+  [[ $ep == *:* && $ep != *'['* ]] || return 1
+  ip=${ep%:*}
+  port=${ep##*:}
+  valid_ipv4 "$ip" || return 1
+  [[ $port =~ ^[0-9]+$ && $port -ge 1 && $port -le 65535 ]] || return 1
+  live=$(p2p_tool show "$P2P_IF" endpoints 2>/dev/null | awk -F '\t' -v k="$P2P_HOME_PUB" '$1 == k { print $2; exit }' || true)
+  if [[ $live != "$ep" ]]; then
+    p2p_tool set "$P2P_IF" peer "$P2P_HOME_PUB" endpoint "$ep" || return 1
+    log "awgp2p home endpoint ${ep}"
+  fi
+  ensure_lookup_main_rule "$P2P_HOME_EP_RULE_PRIO" "$ip" || return 1
+  prev=""
+  if [[ -f ${AWG_RUN_DIR}/p2p.endpoint ]]; then
+    prev=$(tr -d '[:space:]' <"${AWG_RUN_DIR}/p2p.endpoint")
+  fi
+  if [[ $prev != "$ep" ]]; then
+    prev_ip=${prev%:*}
+    if [[ -n $prev_ip && $prev_ip != "$ip" ]]; then
+      p2p_unexclude "$prev_ip"
+    fi
+    nft add element inet "$AWG_NFT" exclude_v4 "{ ${ip}/32 }" 2>/dev/null || true
+    printf '%s\n' "$ep" >"${AWG_RUN_DIR}/p2p.endpoint"
+  fi
+}
+
+p2p_update_endpoint() {
+  local body spub sep found=""
+  if ! body=$(curl -fsS --proto =http --max-redirs 0 --max-filesize 100000 -m 5 --interface "$P2P_IF" "$P2P_SIGNAL" 2>/dev/null); then
+    if [[ ${p2p_signal_state:-} != fail ]]; then
+      log "awgp2p signal unreachable"
+      p2p_signal_state=fail
+    fi
+    return 0
+  fi
+  if [[ ${p2p_signal_state:-} == fail ]]; then
+    log "awgp2p signal reachable"
+  fi
+  p2p_signal_state=ok
+  while read -r spub sep _; do
+    spub=$(trim "$spub")
+    [[ -z $spub || $spub == \#* ]] && continue
+    [[ $spub == "$P2P_HOME_PUB" ]] || continue
+    found=$(trim "$sep")
+    break
+  done <<<"$body"
+  if [[ -z $found ]]; then
+    if [[ ${p2p_home_seen:-} != miss ]]; then
+      log "awgp2p home peer is not in the signal"
+      p2p_home_seen=miss
+    fi
+    return 0
+  fi
+  if [[ ${p2p_home_seen:-} == miss ]]; then
+    log "awgp2p home peer is in the signal"
+  fi
+  p2p_home_seen=hit
+  if ! p2p_set_home_endpoint "$found"; then
+    if [[ ${p2p_set_state:-} != fail ]]; then
+      log "awgp2p could not set the home endpoint"
+      p2p_set_state=fail
+    fi
+    return 0
+  fi
+  p2p_set_state=ok
+}
+
+p2p_home_handshake() {
+  p2p_tool show "$P2P_IF" latest-handshakes 2>/dev/null | awk -F '\t' -v k="$P2P_HOME_PUB" '$1 == k { print $2; exit }'
+}
+
+p2p_route_on() {
+  ip route replace "$P2P_HOME_LAN" dev "$P2P_IF" src "$P2P_ADDR_HOST" metric "$P2P_ROUTE_METRIC" || return 1
+  ip route replace "$P2P_HOME_LAN" dev "$P2P_IF" src "$P2P_ADDR_HOST" metric "$P2P_ROUTE_METRIC" table "$AWG_TABLE" || return 1
+  ip route replace "$P2P_HOME_LAN" dev "$P2P_IF" src "$P2P_ADDR_HOST" metric "$P2P_ROUTE_METRIC" table "$AWG_PEER_TABLE" || return 1
+}
+
+p2p_route_off() {
+  ip route del "$P2P_HOME_LAN" dev "$P2P_IF" 2>/dev/null || true
+  ip route del "$P2P_HOME_LAN" dev "$P2P_IF" table "$AWG_TABLE" 2>/dev/null || true
+  ip route del "$P2P_HOME_LAN" dev "$P2P_IF" table "$AWG_PEER_TABLE" 2>/dev/null || true
+}
+
+p2p_update_route() {
+  local hs now fresh=0
+  hs=$(p2p_home_handshake 2>/dev/null || true)
+  now=$(date +%s)
+  if [[ ${hs:-} =~ ^[0-9]+$ && $hs -gt 0 && $((now - hs)) -lt ${P2P_FRESH:-150} ]]; then
+    fresh=1
+  fi
+  if [[ $fresh -eq 1 ]]; then
+    if p2p_route_on; then
+      if [[ ${p2p_route_state:-} != on ]]; then
+        log "awgp2p home handshake fresh; ${P2P_HOME_LAN} via ${P2P_IF}"
+        p2p_route_state=on
+      fi
+    fi
+    return 0
+  fi
+  if [[ ${p2p_route_state:-} == on ]]; then
+    p2p_route_off
+    log "awgp2p home handshake stale; ${P2P_HOME_LAN} falls back"
+    p2p_route_state=off
   fi
 }

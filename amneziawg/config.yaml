@@ -1,5 +1,5 @@
 name: AmneziaWG Selective Route
-version: "1.0.3"
+version: "1.0.4"
 image: "ghcr.io/waitancheg/{arch}-addon-amneziawg"
 slug: amneziawg
 description: AmneziaWG client that routes only selected domains and CIDRs. Host DNS settings are left unchanged.
@@ -44,6 +44,17 @@ options:
   warmup: true
   route_timeout: 86400
   log_level: info
+  p2p: false
+  p2p_listen_port: 51830
+  p2p_address: 10.9.10.3/24
+  p2p_hub: 151.243.180.151:51830
+  p2p_hub_public_key: "aTKOvAvSQlPvrb0yFVtFp7Jatz0THlfXg6VP6x7s5A8="
+  p2p_hub_allowed: 10.9.10.1/32
+  p2p_home_public_key: "+3je3GZZ8/6JM8X+bl8GzL3pQlX/xulXiEQINCIC23Q="
+  p2p_home_tunnel: 10.9.10.2/32
+  p2p_home_lan: 192.168.1.0/24
+  p2p_handshake: 150
+  p2p_signal: http://10.9.10.1:8088/endpoints
 schema:
   awg_conf: str
   private_key: password?
@@ -73,4 +84,15 @@ schema:
   warmup: bool
   route_timeout: int(60,604800)
   log_level: list(trace|debug|info|notice|warning|error|fatal)
+  p2p: bool
+  p2p_listen_port: int(1,65535)
+  p2p_address: str
+  p2p_hub: str
+  p2p_hub_public_key: str
+  p2p_hub_allowed: str
+  p2p_home_public_key: str
+  p2p_home_tunnel: str
+  p2p_home_lan: str
+  p2p_handshake: int(30,3600)
+  p2p_signal: str
 stage: stable
