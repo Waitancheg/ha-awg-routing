@@ -87,3 +87,44 @@ configuration:
   log_level:
     name: Log level
     description: Controls add-on log verbosity.
+  p2p:
+    name: Direct home tunnel
+    description: >-
+      Optional second AmneziaWG interface awgp2p between this host and the home
+      peer, via a VPS hub. Off by default. While off, the main tunnel is unchanged.
+      Obfuscation is copied from the main config. The first start generates a
+      key in /data and logs only the public key.
+  p2p_listen_port:
+    name: awgp2p listen port
+    description: Fixed UDP port for awgp2p. Default 51830. Must not be the main tunnel's listen port.
+  p2p_address:
+    name: awgp2p address
+    description: Address of this host inside the direct tunnel. Default 10.9.10.3/24.
+  p2p_hub:
+    name: Hub endpoint
+    description: VPS hub as IPv4:port. This endpoint does not change. Default 151.243.180.151:51830.
+  p2p_hub_public_key:
+    name: Hub public key
+    description: Public key of the VPS hub peer.
+  p2p_hub_allowed:
+    name: Hub tunnel address
+    description: AllowedIPs for the hub, the hub's tunnel address. Default 10.9.10.1/32. The signal service must be on this host.
+  p2p_home_public_key:
+    name: Home public key
+    description: Public key of the home peer. Its endpoint is learned from the signal service.
+  p2p_home_tunnel:
+    name: Home tunnel address
+    description: Home peer's address inside awgp2p. Default 10.9.10.2/32.
+  p2p_home_lan:
+    name: Home LAN
+    description: >-
+      IPv4 prefix routed via awgp2p while the home handshake is fresh, then
+      removed so traffic falls back to the main tunnel. Default 192.168.1.0/24.
+  p2p_handshake:
+    name: Home handshake freshness
+    description: Seconds. While the home handshake is younger than this, the home LAN prefers awgp2p. Default 150.
+  p2p_signal:
+    name: Endpoint signal URL
+    description: >-
+      HTTP endpoint reached only through awgp2p. Lines are "pubkey ip:port unix-time".
+      Default http://10.9.10.1:8088/endpoints. The host must sit inside the hub AllowedIPs and the awgp2p subnet.

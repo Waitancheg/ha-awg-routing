@@ -7,12 +7,19 @@ source /usr/lib/awg/lib.sh
 source "${AWG_RUN_DIR}/runtime.env"
 
 pid=""
+p2p_sup=""
 # Invoked by the signal trap.
 # shellcheck disable=SC2317
 on_term() {
+  if [[ -n $p2p_sup ]]; then
+    kill "$p2p_sup" 2>/dev/null || true
+  fi
   if [[ -n $pid ]]; then
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
+  fi
+  if [[ -n $p2p_sup ]]; then
+    wait "$p2p_sup" 2>/dev/null || true
   fi
   exit 143
 }
@@ -57,7 +64,16 @@ rp_if=$(sysctl -n "net.ipv4.conf.${AWG_IF}.rp_filter" 2>/dev/null || echo '?')
 rp_all=$(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null || echo '?')
 log "rp_filter ${AWG_IF}=${rp_if} all=${rp_all}"
 
+if [[ ${opt_p2p:-false} == true ]]; then
+  /usr/bin/awg-p2p &
+  p2p_sup=$!
+fi
+
 set +e
 wait "$pid"
 rc=$?
+if [[ -n $p2p_sup ]]; then
+  kill "$p2p_sup" 2>/dev/null || true
+  wait "$p2p_sup" 2>/dev/null || true
+fi
 exit "$rc"

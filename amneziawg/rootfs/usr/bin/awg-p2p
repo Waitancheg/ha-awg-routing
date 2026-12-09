@@ -1,0 +1,42 @@
+#!/bin/bash
+set -uo pipefail
+# shellcheck source=../lib/awg/lib.sh
+source "${AWG_LIB:-/usr/lib/awg/lib.sh}"
+# shellcheck disable=SC1091
+source "${AWG_RUN_DIR}/runtime.env"
+
+[[ ${opt_p2p:-false} == true ]] || exit 0
+
+printf '%s\n' "$$" >"${AWG_RUN_DIR}/p2p-sup.pid"
+export WG_PROCESS_FOREGROUND=1
+export LOG_LEVEL
+p2p_go=""
+fail_logged=0
+
+# shellcheck disable=SC2317
+on_term() {
+  p2p_kill_go
+  rm -f "${AWG_RUN_DIR}/p2p-sup.pid"
+  exit 0
+}
+trap on_term TERM INT
+
+while true; do
+  if p2p_start_go; then
+    log "awgp2p is up, address ${P2P_ADDRESS}, listen ${P2P_LISTEN}"
+    fail_logged=0
+    while kill -0 "$p2p_go" 2>/dev/null; do
+      p2p_update_endpoint || true
+      p2p_update_route || true
+      sleep "${P2P_POLL_SECONDS:-20}" &
+      wait $! || true
+    done
+    log "awgp2p process exited"
+    p2p_go=""
+  elif [[ $fail_logged -eq 0 ]]; then
+    log "awgp2p did not start"
+    fail_logged=1
+  fi
+  sleep 5 &
+  wait $! || true
+done
