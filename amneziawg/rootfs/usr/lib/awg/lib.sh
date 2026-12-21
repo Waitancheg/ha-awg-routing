@@ -219,6 +219,62 @@ resolve_name() {
   return 1
 }
 
+handshake_is_fresh() {
+  local hs=${1:-0} max=${2:-$AWG_HANDSHAKE_MAX_AGE} now
+  now=$(date +%s)
+  [[ $hs =~ ^[0-9]+$ && $hs -gt 0 && $((now - hs)) -lt $max ]]
+}
+
+awg0_handshake() {
+  local dump line hs=0
+  dump=$(awg show "$AWG_IF" dump 2>/dev/null || true)
+  line=$(printf '%s\n' "$dump" | sed -n '2p')
+  if [[ -n $line ]]; then
+    IFS=$'\t' read -r _ _ _ _ hs _ <<<"$line"
+  fi
+  [[ ${hs:-0} =~ ^[0-9]+$ ]] || hs=0
+  printf '%s' "$hs"
+}
+
+parse_host_port() {
+  local ep=$1 host port
+  [[ $ep == *:* && $ep != *'['* && $ep != *']'* ]] || return 1
+  port=${ep##*:}
+  host=${ep%:*}
+  [[ -n $host && $host != *:* ]] || return 1
+  [[ $port =~ ^[0-9]+$ && $port -ge 1 && $port -le 65535 ]] || return 1
+  if [[ $host =~ ^[0-9.]+$ ]]; then
+    valid_ipv4 "$host" || return 1
+  else
+    [[ ${#host} -le 253 && $host =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || return 1
+    [[ $host != *..* && $host != *.-* && $host != *-.* ]] || return 1
+  fi
+  PARSED_HOST=$host
+  PARSED_PORT=$port
+}
+
+nft_exclude_add() {
+  local ip=$1
+  [[ -n $ip ]] || return 0
+  nft add element inet "$AWG_NFT" exclude_v4 "{ ${ip}/32 }" 2>/dev/null || true
+}
+
+nft_exclude_drop() {
+  local ip=$1 c hep=""
+  [[ -n $ip ]] || return 0
+  [[ $ip == "${ENDPOINT_IP:-}" || $ip == "${P2P_HUB_IP:-}" ]] && return 0
+  if [[ -f ${AWG_RUN_DIR}/p2p.endpoint ]]; then
+    hep=$(tr -d '[:space:]' <"${AWG_RUN_DIR}/p2p.endpoint")
+    [[ ${hep%:*} == "$ip" ]] && return 0
+  fi
+  if [[ -n ${EXCLUDES+x} ]]; then
+    for c in "${EXCLUDES[@]}"; do
+      [[ $c == "$ip" || $c == "${ip}/32" ]] && return 0
+    done
+  fi
+  nft delete element inet "$AWG_NFT" exclude_v4 "{ ${ip} }" 2>/dev/null || true
+}
+
 canonical_iface_key() {
   case ${1,,} in
     privatekey) printf PrivateKey ;;
@@ -543,19 +599,20 @@ write_runtime_env() {
     esac
     if [[ ${opt_p2p:-false} == true ]]; then
       printf 'opt_p2p=%q\n' true
-      printf 'P2P_ADDRESS=%q\n' "$opt_p2p_address"
+      printf 'P2P_ADDRESS=%q\n' "$P2P_ADDRESS"
       printf 'P2P_ADDR_HOST=%q\n' "$P2P_ADDR_HOST"
-      printf 'P2P_LISTEN=%q\n' "$opt_p2p_listen"
+      printf 'P2P_LISTEN=%q\n' "$P2P_LISTEN"
       printf 'P2P_PUB=%q\n' "$P2P_PUB"
+      printf 'P2P_HUB_HOST=%q\n' "$P2P_HUB_HOST"
       printf 'P2P_HUB_IP=%q\n' "$P2P_HUB_IP"
       printf 'P2P_HUB_PORT=%q\n' "$P2P_HUB_PORT"
-      printf 'P2P_HUB_PUB=%q\n' "$opt_p2p_hub_pub"
-      printf 'P2P_HOME_PUB=%q\n' "$opt_p2p_home_pub"
-      printf 'P2P_HOME_LAN=%q\n' "$opt_p2p_home_lan"
-      printf 'P2P_HOME_TUNNEL=%q\n' "$opt_p2p_home_tunnel"
-      printf 'P2P_SIGNAL=%q\n' "$opt_p2p_signal"
+      printf 'P2P_HUB_PUB=%q\n' "$P2P_HUB_PUB"
+      printf 'P2P_HOME_PUB=%q\n' "$P2P_HOME_PUB"
+      printf 'P2P_HOME_LAN=%q\n' "$P2P_HOME_LAN"
+      printf 'P2P_HOME_TUNNEL=%q\n' "$P2P_HOME_TUNNEL"
+      printf 'P2P_SIGNAL=%q\n' "$P2P_SIGNAL"
       printf 'P2P_SIGNAL_IP=%q\n' "$P2P_SIGNAL_IP"
-      printf 'P2P_FRESH=%q\n' "$opt_p2p_handshake"
+      printf 'P2P_FRESH=%q\n' "$P2P_FRESH"
       printf 'P2P_NET=%q\n' "$P2P_NET"
     fi
   } >"${AWG_RUN_DIR}/runtime.env"
@@ -791,12 +848,15 @@ prepare_p2p() {
   [[ $opt_p2p_listen =~ ^[0-9]+$ && $opt_p2p_listen -ge 1 && $opt_p2p_listen -le 65535 ]] ||
     p2p_fail "awgp2p listen port is invalid" || return 1
   valid_addr "$opt_p2p_address" || p2p_fail "awgp2p address is invalid" || return 1
-  [[ $opt_p2p_hub == *:* && $opt_p2p_hub != *'['* ]] || p2p_fail "awgp2p hub endpoint must be ipv4:port" || return 1
-  P2P_HUB_PORT=${opt_p2p_hub##*:}
-  P2P_HUB_IP=${opt_p2p_hub%:*}
-  valid_ipv4 "$P2P_HUB_IP" || p2p_fail "awgp2p hub endpoint must be ipv4:port" || return 1
-  [[ $P2P_HUB_PORT =~ ^[0-9]+$ && $P2P_HUB_PORT -ge 1 && $P2P_HUB_PORT -le 65535 ]] ||
-    p2p_fail "awgp2p hub endpoint must be ipv4:port" || return 1
+  parse_host_port "$opt_p2p_hub" || p2p_fail "awgp2p hub endpoint must be ipv4:port or hostname:port" || return 1
+  P2P_HUB_HOST=$PARSED_HOST
+  P2P_HUB_PORT=$PARSED_PORT
+  if valid_ipv4 "$P2P_HUB_HOST"; then
+    P2P_HUB_IP=$P2P_HUB_HOST
+  else
+    P2P_HUB_IP=$(resolve_name "$P2P_HUB_HOST") ||
+      p2p_fail "cannot resolve awgp2p hub ${P2P_HUB_HOST}" || return 1
+  fi
   valid_key "$opt_p2p_hub_pub" || p2p_fail "awgp2p hub public key is invalid" || return 1
   valid_key "$opt_p2p_home_pub" || p2p_fail "awgp2p home public key is invalid" || return 1
   [[ $opt_p2p_hub_pub != "$opt_p2p_home_pub" ]] || p2p_fail "awgp2p hub and home public keys must differ" || return 1
@@ -850,6 +910,14 @@ prepare_p2p() {
   printf '%s\n' "$P2P_PUB" >"${AWG_DATA}/awgp2p.pub" || return 1
   chmod 644 "${AWG_DATA}/awgp2p.pub" || true
   log "awgp2p public key ${P2P_PUB}"
+  P2P_ADDRESS=$opt_p2p_address
+  P2P_LISTEN=$opt_p2p_listen
+  P2P_HUB_PUB=$opt_p2p_hub_pub
+  P2P_HOME_PUB=$opt_p2p_home_pub
+  P2P_HOME_LAN=$opt_p2p_home_lan
+  P2P_HOME_TUNNEL=$opt_p2p_home_tunnel
+  P2P_SIGNAL=$opt_p2p_signal
+  P2P_FRESH=$opt_p2p_handshake
   write_p2p_conf || return 1
   unset P2P_PRIV
 }
@@ -980,15 +1048,7 @@ p2p_start_go() {
 }
 
 p2p_unexclude() {
-  local ip=$1 c
-  [[ -n $ip ]] || return 0
-  [[ $ip == "${ENDPOINT_IP:-}" || $ip == "${P2P_HUB_IP:-}" ]] && return 0
-  if [[ -n ${EXCLUDES+x} ]]; then
-    for c in "${EXCLUDES[@]}"; do
-      [[ $c == "$ip" || $c == "${ip}/32" ]] && return 0
-    done
-  fi
-  nft delete element inet "$AWG_NFT" exclude_v4 "{ ${ip} }" 2>/dev/null || true
+  nft_exclude_drop "$1"
 }
 
 p2p_set_home_endpoint() {
@@ -1013,7 +1073,7 @@ p2p_set_home_endpoint() {
     if [[ -n $prev_ip && $prev_ip != "$ip" ]]; then
       p2p_unexclude "$prev_ip"
     fi
-    nft add element inet "$AWG_NFT" exclude_v4 "{ ${ip}/32 }" 2>/dev/null || true
+    nft_exclude_add "$ip"
     printf '%s\n' "$ep" >"${AWG_RUN_DIR}/p2p.endpoint"
   fi
 }
@@ -1061,6 +1121,64 @@ p2p_update_endpoint() {
 
 p2p_home_handshake() {
   p2p_tool show "$P2P_IF" latest-handshakes 2>/dev/null | awk -F '\t' -v k="$P2P_HOME_PUB" '$1 == k { print $2; exit }'
+}
+
+p2p_hub_handshake() {
+  p2p_tool show "$P2P_IF" latest-handshakes 2>/dev/null | awk -F '\t' -v k="$P2P_HUB_PUB" '$1 == k { print $2; exit }'
+}
+
+p2p_write_hub_endpoint() {
+  local conf="${AWG_RUN_DIR}/awgp2p.conf"
+  [[ -f $conf ]] || return 0
+  sed -i "s/^Endpoint = .*/Endpoint = ${P2P_HUB_IP}:${P2P_HUB_PORT}/" "$conf"
+}
+
+refresh_endpoint() {
+  local new old
+  [[ ${ENDPOINT_HOST:-} != "${ENDPOINT_IP:-}" ]] || return 0
+  if handshake_is_fresh "$(awg0_handshake)" "$AWG_HANDSHAKE_MAX_AGE"; then
+    return 0
+  fi
+  new=$(resolve_name "$ENDPOINT_HOST") || {
+    log "endpoint ${ENDPOINT_HOST} did not resolve; keeping ${ENDPOINT_IP}"
+    return 0
+  }
+  [[ $new == "$ENDPOINT_IP" ]] && return 0
+  log "endpoint ${ENDPOINT_HOST} changed from ${ENDPOINT_IP} to ${new}"
+  old=$ENDPOINT_IP
+  ENDPOINT_IP=$new
+  nft_exclude_drop "$old"
+  nft_exclude_add "$ENDPOINT_IP"
+  ensure_endpoint_rule
+  awg set "$AWG_IF" peer "$PEER_PUB" endpoint "${ENDPOINT_IP}:${ENDPOINT_PORT}"
+  write_runtime_env
+}
+
+refresh_p2p_hub() {
+  local new old
+  [[ ${opt_p2p:-false} == true ]] || return 0
+  [[ ${P2P_HUB_HOST:-} != "${P2P_HUB_IP:-}" ]] || return 0
+  if handshake_is_fresh "$(p2p_hub_handshake)" "$AWG_HANDSHAKE_MAX_AGE"; then
+    return 0
+  fi
+  new=$(resolve_name "$P2P_HUB_HOST") || {
+    log "awgp2p hub ${P2P_HUB_HOST} did not resolve; keeping ${P2P_HUB_IP}"
+    return 0
+  }
+  [[ $new == "$P2P_HUB_IP" ]] && return 0
+  log "awgp2p hub ${P2P_HUB_HOST} changed from ${P2P_HUB_IP} to ${new}"
+  old=$P2P_HUB_IP
+  P2P_HUB_IP=$new
+  nft_exclude_drop "$old"
+  nft_exclude_add "$P2P_HUB_IP"
+  ensure_lookup_main_rule "$P2P_HUB_RULE_PRIO" "$P2P_HUB_IP" ||
+    log "awgp2p hub ip rule was not updated"
+  if ip link show "$P2P_IF" >/dev/null 2>&1; then
+    p2p_tool set "$P2P_IF" peer "$P2P_HUB_PUB" endpoint "${P2P_HUB_IP}:${P2P_HUB_PORT}" ||
+      log "awgp2p could not set the hub endpoint"
+  fi
+  p2p_write_hub_endpoint
+  write_runtime_env
 }
 
 p2p_route_on() {

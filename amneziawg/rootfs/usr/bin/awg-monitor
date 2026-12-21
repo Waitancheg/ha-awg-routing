@@ -42,23 +42,6 @@ publish() {
   fi
 }
 
-refresh_endpoint() {
-  local new
-  [[ $ENDPOINT_HOST != "$ENDPOINT_IP" ]] || return 0
-  new=$(resolve_name "$ENDPOINT_HOST") || {
-    log "endpoint ${ENDPOINT_HOST} did not resolve; keeping ${ENDPOINT_IP}"
-    return 0
-  }
-  [[ $new == "$ENDPOINT_IP" ]] && return 0
-  log "endpoint ${ENDPOINT_HOST} changed from ${ENDPOINT_IP} to ${new}"
-  nft delete element inet "$AWG_NFT" exclude_v4 "{ ${ENDPOINT_IP} }" 2>/dev/null || true
-  nft add element inet "$AWG_NFT" exclude_v4 "{ ${new}/32 }"
-  ENDPOINT_IP=$new
-  ensure_endpoint_rule
-  awg set "$AWG_IF" peer "$PEER_PUB" endpoint "${ENDPOINT_IP}:${ENDPOINT_PORT}"
-  write_runtime_env
-}
-
 while true; do
   hs=0 rx=0 tx=0 up=0
   if [[ -f ${AWG_RUN_DIR}/ready ]] && ip link show "$AWG_IF" >/dev/null 2>&1; then

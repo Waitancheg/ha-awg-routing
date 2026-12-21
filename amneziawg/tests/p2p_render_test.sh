@@ -217,6 +217,75 @@ load_options
 prepare_config >/tmp/awg-p2p-badsig.out 2>&1 || true
 [[ ! -e ${AWG_RUN_DIR}/awgp2p.conf ]] && grep -q "PrivateKey = ${key1}" "${AWG_RUN_DIR}/awg0.conf" && ok "bad signal leaves main tunnel" || bad "bad signal leaves main tunnel"
 
+parse_host_port "203.0.113.1:51830" && [[ $PARSED_HOST == 203.0.113.1 && $PARSED_PORT == 51830 ]] && ok "parse ipv4 hub" || bad "parse ipv4 hub"
+parse_host_port "waitancheg.duckdns.org:51830" && [[ $PARSED_HOST == waitancheg.duckdns.org && $PARSED_PORT == 51830 ]] && ok "parse hostname hub" || bad "parse hostname hub"
+if parse_host_port "waitancheg.duckdns.org"; then bad "parse hub missing port"; else ok "parse hub missing port"; fi
+if parse_host_port "[::1]:51830"; then bad "parse hub ipv6"; else ok "parse hub ipv6"; fi
+if parse_host_port "999.1.1.1:51830"; then bad "parse hub bad ipv4"; else ok "parse hub bad ipv4"; fi
+if parse_host_port "bad host:51830"; then bad "parse hub bad hostname"; else ok "parse hub bad hostname"; fi
+
+resolve_name() {
+  [[ $1 == waitancheg.duckdns.org ]] && printf '%s' 82.39.215.212
+}
+
+host_hub=$(jq -n --arg conf "$pasted" --arg home "$home_pub" --arg hub "$hub_pub" '{
+  awg_conf: $conf,
+  p2p: true,
+  p2p_listen_port: 51830,
+  p2p_address: "10.9.10.3/24",
+  p2p_hub: "waitancheg.duckdns.org:51830",
+  p2p_hub_public_key: $hub,
+  p2p_hub_allowed: "10.9.10.1/32",
+  p2p_home_public_key: $home,
+  p2p_home_tunnel: "10.9.10.2/32",
+  p2p_home_lan: "192.168.1.0/24",
+  p2p_handshake: 150,
+  p2p_signal: "http://10.9.10.1:8088/endpoints",
+  endpoint: "", keepalive: 25, mtu: 1280,
+  domains: ["example.com"], cidrs: ["203.0.113.0/24"],
+  exclude_cidrs: ["192.168.2.0/24"],
+  strict: true, warmup: false, route_timeout: 86400, log_level: "info"
+}')
+AWG_DATA=$(mktemp -d)
+run_prepare "$host_hub" >/tmp/awg-p2p-host.out 2>&1 || true
+grep -q 'Endpoint = 82.39.215.212:51830' "${AWG_RUN_DIR}/awgp2p.conf" && ok "hostname hub resolved" || bad "hostname hub resolved"
+grep -q 'P2P_HUB_HOST=waitancheg.duckdns.org' "${AWG_RUN_DIR}/runtime.env" && grep -q 'P2P_HUB_IP=82.39.215.212' "${AWG_RUN_DIR}/runtime.env" && ok "hostname hub runtime" || bad "hostname hub runtime"
+grep -q "PrivateKey = ${key1}" "${AWG_RUN_DIR}/awg0.conf" && ok "hostname hub keeps main conf" || bad "hostname hub keeps main conf"
+
+resolve_name() { return 1; }
+AWG_DATA=$(mktemp -d)
+run_prepare "$host_hub" >/tmp/awg-p2p-dnsfail.out 2>&1 || true
+dnsfail=$(</tmp/awg-p2p-dnsfail.out)
+[[ $dnsfail == *"cannot resolve awgp2p hub waitancheg.duckdns.org"* && $dnsfail == *"awgp2p left down; main tunnel config is unchanged"* ]] && ok "hub dns fail logged" || bad "hub dns fail logged"
+[[ ! -e ${AWG_RUN_DIR}/awgp2p.conf ]] && grep -q "PrivateKey = ${key1}" "${AWG_RUN_DIR}/awg0.conf" && ok "hub dns fail leaves main tunnel" || bad "hub dns fail leaves main tunnel"
+
+expect_p2p_down() {
+  local name=$1 hub=$2 json
+  json=$(jq -n --arg conf "$pasted" --arg home "$home_pub" --arg hub "$hub_pub" --arg ep "$hub" '{
+    awg_conf: $conf, p2p: true, p2p_hub: $ep,
+    p2p_hub_public_key: $hub, p2p_home_public_key: $home,
+    endpoint: "", keepalive: 25, mtu: 1280,
+    domains: ["example.com"], cidrs: [], exclude_cidrs: [],
+    strict: true, warmup: false, route_timeout: 86400, log_level: "info"
+  }')
+  AWG_DATA=$(mktemp -d)
+  run_prepare "$json" >/tmp/awg-p2p-badhub.out 2>&1 || true
+  if [[ ! -e ${AWG_RUN_DIR}/awgp2p.conf ]] && grep -q "PrivateKey = ${key1}" "${AWG_RUN_DIR}/awg0.conf" &&
+    grep -q "awgp2p hub endpoint must be ipv4:port or hostname:port" /tmp/awg-p2p-badhub.out &&
+    grep -q "awgp2p left down; main tunnel config is unchanged" /tmp/awg-p2p-badhub.out; then
+    ok "$name"
+  else
+    bad "$name"
+  fi
+}
+
+expect_p2p_down "invalid hub missing port" "waitancheg.duckdns.org"
+expect_p2p_down "invalid hub ipv6" "[2001:db8::1]:51830"
+expect_p2p_down "invalid hub bad ipv4" "999.1.1.1:51830"
+expect_p2p_down "invalid hub bad hostname" "bad host:51830"
+expect_p2p_down "invalid hub empty host" ":51830"
+expect_p2p_down "invalid hub bad port" "waitancheg.duckdns.org:0"
+
 if [[ $fails -eq 0 ]]; then
   echo "all p2p render tests passed"
 else

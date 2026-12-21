@@ -102,7 +102,7 @@ configuration:
     description: Адрес этого хоста в прямом туннеле. По умолчанию 10.9.10.3/24.
   p2p_hub:
     name: Endpoint хаба
-    description: VPS-хаб в виде IPv4:port. Этот endpoint не меняется. По умолчанию 151.243.180.151:51830.
+    description: VPS-хаб в виде IPv4:port или hostname:port. Имя резолвится при старте и снова, пока handshake с хабом устарел. По умолчанию 151.243.180.151:51830.
   p2p_hub_public_key:
     name: Публичный ключ хаба
     description: Публичный ключ пира VPS-хаба.
