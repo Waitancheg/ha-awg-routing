@@ -102,7 +102,7 @@ configuration:
     description: Address of this host inside the direct tunnel. Default 10.9.10.3/24.
   p2p_hub:
     name: Hub endpoint
-    description: VPS hub as IPv4:port. This endpoint does not change. Default 151.243.180.151:51830.
+    description: VPS hub as IPv4:port or hostname:port. A hostname is resolved at start and again while the hub handshake is stale. Default 151.243.180.151:51830.
   p2p_hub_public_key:
     name: Hub public key
     description: Public key of the VPS hub peer.
